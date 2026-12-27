@@ -1,0 +1,1162 @@
+#!/usr/bin/env bash
+# localcmdpkg: 自作コマンドをインストール・更新・削除する（apt 風の管理ツール）
+# Linux / Windows(Git Bash) 共用。必要なものは bash 4 以上と git だけ。
+#
+# 配布元は、一覧ファイル localcmdpkg.catalog を置いた git リポジトリ。
+# コミット済みの内容だけを配布する。使い方は localcmdpkg help を参照。
+set -uo pipefail
+
+# git-gui やフックから起動したときに、別のリポジトリを見てしまうのを防ぐ
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
+
+CATALOG=localcmdpkg.catalog
+DATA_DIR=${LOCALCMDPKG_HOME:-$HOME/.local/share/localcmdpkg}
+BIN_DIR=${LOCALCMDPKG_BIN:-$HOME/bin}
+CACHE=$DATA_DIR/source.git        # 配布元の控え（bare リポジトリ）
+REGISTRY=$DATA_DIR/installed.tsv  # 導入先の記録: ディレクトリ, パッケージ, ファイル, ハッシュ
+EXCLUDED=$DATA_DIR/excluded.txt   # 管理の対象から外したフォルダ（1行に1つ）
+BACKUP_ROOT=$DATA_DIR/backup
+TAB=$'\t'
+
+usage() {
+    cat <<'USAGE'
+使い方: localcmdpkg <コマンド> [オプション] [パッケージ...]
+
+  init [配布元]         配布元の git リポジトリ（URL またはフォルダ）を登録する
+                        省略すると、候補を表示して y/n で確認する
+                        （リポジトリにリモート origin があれば、その URL が候補になる）
+  update                配布元の最新の情報を取り込む（ファイルは書き換えない）
+  list                  パッケージの一覧と、導入先ごとの状態を表示する
+  install <名前...>     インストールする
+  upgrade [名前...]     記録されているすべての導入先を最新にする
+  remove <名前...>      削除する
+  diff <名前...>        導入先のファイルと最新版の違いを表示する
+  scan <フォルダ>       手作業でコピーされたファイルを探す（--adopt で管理対象にする）
+  exclude <フォルダ>    フォルダ以下を管理の対象から外す（ファイルは消さない）
+                        upgrade、remove --all、scan の対象にならない。省略すると一覧を表示する
+  include <フォルダ>    exclude を取り消す
+  prune                 ファイルがなくなった導入先を記録から外す
+  help                  この説明を表示する
+
+README の「自己開発のコマンド」欄（今いるリポジトリの README.md が対象）:
+  readme                欄のコマンドが、この PC に入っているか、最新かを表示する
+  readme add <名前...>  欄に追加する（すでにあれば説明を更新、欄がなければ作る）
+  readme remove <名前...>  欄から消す（インストール済みのファイルは消さない）
+  readme install        欄にあって未導入のものを、y/n で確認してインストールする
+
+導入先の指定（install / remove / diff）:
+  指定なし              一覧ファイルの scope に従う
+                        （repo = 今いるリポジトリのルート、global = ~/bin）
+  --repo                今いるリポジトリのルート
+  -g, --global          ~/bin（環境変数 LOCALCMDPKG_BIN で変更できる）
+  --dir <フォルダ>      指定したフォルダ
+
+その他のオプション:
+  --here                upgrade で、今いるリポジトリだけを対象にする
+                        （サブフォルダの導入先も含む）
+  --all                 remove で、記録されているすべての導入先から削除する
+  -n, --dry-run         確認だけ。何が行われるかを表示し、何も変更しない
+  --force               手で変更されたファイルも対象にする（元のファイルは控えを残す）
+
+終了コード: 0=成功  1=失敗、または変更されているため見送ったものがある  2=使い方の誤り
+            （readme は、欄のコマンドがすべて最新なら 0、そうでなければ 1）
+USAGE
+}
+
+die() { echo "localcmdpkg: $*" >&2; exit 1; }
+bad_usage() { echo "localcmdpkg: $*（localcmdpkg help で使い方を表示します）" >&2; exit 2; }
+warn() { echo "localcmdpkg: $*" >&2; RESULT=1; }
+G() { git --git-dir="$CACHE" "$@"; }
+
+trim() {
+    local s=$1
+    s=${s#"${s%%[![:space:]]*}"}
+    TRIMMED=${s%"${s##*[![:space:]]}"}
+}
+
+# ---- 配布元と一覧ファイル ----
+
+# 配布元の path にあるファイルのハッシュを BLOB に入れる
+source_oid() {
+    local entry
+    BLOB=""
+    IFS= read -r -d '' entry < <(G --literal-pathspecs ls-tree -z HEAD -- "$1") || return 1
+    entry=${entry%%"$TAB"*}
+    [[ $entry == *" blob "* ]] || return 1
+    BLOB=${entry##* }
+}
+
+declare -A PKG_SCOPE=() PKG_DESC=() PKG_SPEC=()
+PKG_NAMES=()
+
+load_catalog() {
+    [[ -d $CACHE ]] || die "配布元が登録されていません。localcmdpkg init <配布元> を実行してください。"
+    source_oid "$CATALOG" || die "配布元に $CATALOG がコミットされていません。"
+    local line name scope files desc n=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        n=$((n + 1))
+        line=${line%$'\r'}
+        trim "$line"
+        [[ -z $TRIMMED || $TRIMMED == \#* ]] && continue
+        IFS='|' read -r name scope files desc <<<"$line"
+        trim "$name"; name=$TRIMMED
+        trim "$scope"; scope=$TRIMMED
+        trim "$files"; files=$TRIMMED
+        trim "$desc"; desc=$TRIMMED
+        [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || die "$CATALOG の $n 行目: パッケージ名が正しくありません: $name"
+        [[ -z ${PKG_SPEC[$name]+x} ]] || die "$CATALOG の $n 行目: $name が重複しています。"
+        [[ $scope == repo || $scope == global ]] || die "$CATALOG の $n 行目: scope は repo か global にしてください: $scope"
+        [[ -n $files ]] || die "$CATALOG の $n 行目: ファイルがありません。"
+        PKG_NAMES+=("$name")
+        PKG_SCOPE[$name]=$scope
+        PKG_SPEC[$name]=$files
+        PKG_DESC[$name]=$desc
+    done < <(G cat-file blob "$BLOB")
+}
+
+# パッケージのファイルを F_SRC（配布元のパス）, F_DST（ファイル名）, F_OID に入れる
+load_files() {
+    local spec=${PKG_SPEC[$1]} items item src dst
+    F_SRC=() F_DST=() F_OID=()
+    IFS=',' read -r -a items <<<"$spec"
+    for item in "${items[@]}"; do
+        trim "$item"; item=$TRIMMED
+        src=${item%%:*}
+        if [[ $item == *:* ]]; then dst=${item#*:}; else dst=${src##*/}; fi
+        # 導入先のフォルダの外へ書き出す指定は受け付けない
+        if [[ -z $dst || $dst == . || $dst == .. || $dst == */* || $dst == *\\* || $dst == *"$TAB"* ]]; then
+            warn "$1: 導入先のファイル名が正しくありません: $dst"
+            return 1
+        fi
+        source_oid "$src" || { warn "$1: 配布元にファイルがありません: $src"; return 1; }
+        F_SRC+=("$src") F_DST+=("$dst") F_OID+=("$BLOB")
+    done
+}
+
+pkg_version() {
+    VERSION=$(G --literal-pathspecs log -1 --date=format:%Y%m%d --format='%cd-%h' HEAD -- "${F_SRC[@]}")
+}
+
+require_pkg() {
+    [[ -n ${PKG_SPEC[$1]+x} ]] || die "パッケージが見つかりません: $1（localcmdpkg list で確認できます）"
+}
+
+# ---- 導入先の記録 ----
+
+R_DIR=() R_PKG=() R_FILE=() R_OID=()
+
+load_registry() {
+    load_excluded
+    R_DIR=() R_PKG=() R_FILE=() R_OID=()
+    [[ -f $REGISTRY ]] || return 0
+    local d p f o
+    while IFS=$TAB read -r d p f o; do
+        [[ -n $o ]] || continue
+        R_DIR+=("$d") R_PKG+=("$p") R_FILE+=("$f") R_OID+=("$o")
+    done <"$REGISTRY"
+}
+
+save_registry() {
+    local i tmp=$REGISTRY.tmp.$$
+    mkdir -p "$DATA_DIR" || die "作成できません: $DATA_DIR"
+    (
+        for i in "${!R_DIR[@]}"; do
+            printf '%s\t%s\t%s\t%s\n' "${R_DIR[i]}" "${R_PKG[i]}" "${R_FILE[i]}" "${R_OID[i]}" || exit 1
+        done
+    ) >"$tmp" && mv -f "$tmp" "$REGISTRY" && return 0
+    rm -f "$tmp"
+    die "記録を保存できません: $REGISTRY"
+}
+
+X_DIR=()
+
+load_excluded() {
+    local d
+    X_DIR=()
+    [[ -f $EXCLUDED ]] || return 0
+    while IFS= read -r d; do [[ -z $d ]] || X_DIR+=("$d"); done <"$EXCLUDED"
+}
+
+save_excluded() {
+    local tmp=$EXCLUDED.tmp.$$
+    mkdir -p "$DATA_DIR" || die "作成できません: $DATA_DIR"
+    if { [[ ${#X_DIR[@]} -eq 0 ]] || printf '%s\n' "${X_DIR[@]}"; } >"$tmp" && mv -f "$tmp" "$EXCLUDED"; then return 0; fi
+    rm -f "$tmp"
+    die "記録を保存できません: $EXCLUDED"
+}
+
+# フォルダ $1 が除外の範囲なら、除外したフォルダを X_HIT に入れる
+is_excluded() {
+    for X_HIT in ${X_DIR[@]+"${X_DIR[@]}"}; do
+        [[ $1 == "$X_HIT" || $1 == "${X_HIT%/}"/* ]] && return 0
+    done
+    return 1
+}
+
+# 記録から外す。$3 を省略するとパッケージ全体
+reg_drop() {
+    local i
+    for i in "${!R_DIR[@]}"; do
+        if [[ ${R_DIR[i]} == "$1" && ${R_PKG[i]} == "$2" && ( -z ${3-} || ${R_FILE[i]} == "$3" ) ]]; then
+            unset "R_DIR[i]" "R_PKG[i]" "R_FILE[i]" "R_OID[i]"
+        fi
+    done
+}
+
+reg_set() {
+    reg_drop "$1" "$2" "$3"
+    R_DIR+=("$1") R_PKG+=("$2") R_FILE+=("$3") R_OID+=("$4")
+}
+
+# 記録されているハッシュを RECORDED に入れる（なければ空）
+reg_get() {
+    local i
+    RECORDED=""
+    for i in "${!R_DIR[@]}"; do
+        if [[ ${R_DIR[i]} == "$1" && ${R_PKG[i]} == "$2" && ${R_FILE[i]} == "$3" ]]; then RECORDED=${R_OID[i]}; return 0; fi
+    done
+    return 1
+}
+
+# 導入先の一覧を T_DIR, T_PKG に入れる（同じ組は 1 つにまとめる）
+list_targets() {
+    local i key
+    local -A seen=()
+    T_DIR=() T_PKG=()
+    for i in "${!R_DIR[@]}"; do
+        key=${R_DIR[i]}$TAB${R_PKG[i]}
+        [[ -n ${seen[$key]+x} ]] && continue
+        seen[$key]=1
+        T_DIR+=("${R_DIR[i]}") T_PKG+=("${R_PKG[i]}")
+    done
+}
+
+# ---- ファイルの状態 ----
+
+in_history() { # $1=配布元のパス $2=ハッシュ
+    if [[ -z ${HISTORY[$1]+x} ]]; then
+        HISTORY[$1]=$(G --literal-pathspecs log --format= --raw --no-abbrev --no-renames -m HEAD -- "$1" | cut -d ' ' -f 3,4)
+    fi
+    [[ ${HISTORY[$1]} == *"$2"* ]]
+}
+declare -A HISTORY=()
+
+# ファイルの状態を STATE に入れる。$1=ファイル $2=配布元のパス $3=最新のハッシュ $4=記録のハッシュ
+#   latest=最新  old=以前の版（変更なし）  modified=配布した版と一致しない  missing=ない
+# 改行が CRLF になっているだけのファイルは、変更とみなさない（autocrlf 対策）
+file_state() {
+    local raw lf
+    if [[ -L $1 ]]; then STATE=modified; return; fi
+    if [[ ! -e $1 ]]; then STATE=missing; return; fi
+    if [[ ! -f $1 ]]; then STATE=modified; return; fi
+    STATE=modified
+    raw=$(G hash-object --stdin <"$1") && [[ -n $raw ]] || return
+    if [[ $raw == "$3" ]]; then STATE=latest; return; fi
+    if [[ $raw == "$4" ]] || { [[ -n $2 ]] && in_history "$2" "$raw"; }; then STATE=old; return; fi
+    lf=$(tr -d '\r' <"$1" | G hash-object --stdin)
+    if [[ $lf == "$3" ]]; then STATE=latest; return; fi
+    if [[ $lf == "$4" ]] || { [[ -n $2 ]] && in_history "$2" "$lf"; }; then STATE=old; fi
+}
+
+# パッケージ全体の状態を PSTATE に入れる（load_files 済みであること）
+pkg_state() { # $1=ディレクトリ $2=パッケージ
+    local i missing=0
+    PSTATE=latest
+    for i in "${!F_DST[@]}"; do
+        reg_get "$1" "$2" "${F_DST[i]}" || true
+        file_state "$1/${F_DST[i]}" "${F_SRC[i]}" "${F_OID[i]}" "$RECORDED"
+        case $STATE in
+            modified) PSTATE=modified; return ;;
+            missing) missing=$((missing + 1)); PSTATE=old ;;
+            old) PSTATE=old ;;
+        esac
+    done
+    if [[ $missing -eq ${#F_DST[@]} ]]; then PSTATE=missing; fi
+}
+
+backup() {
+    local d=$BACKUP_ROOT/$STAMP n=1
+    while [[ -e $d/$n ]]; do n=$((n + 1)); done
+    mkdir -p "$d/$n" && cp -pP -- "$1" "$d/$n/" && printf '%s\n' "$1" >"$d/$n/元の場所.txt" || return 1
+    echo "    控え: $d/$n/${1##*/}"
+}
+
+# 途中で止まっても壊れたファイルが残らないように、同じフォルダに書いてから置き換える
+write_file() { # $1=ハッシュ $2=書き込み先
+    local tmp=$2.localcmdpkg-tmp.$$
+    if G cat-file blob "$1" >"$tmp" && chmod 755 "$tmp" && mv -f -- "$tmp" "$2"; then return 0; fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+# 1つの導入先にパッケージを置く（load_files 済みであること）
+place() { # $1=ディレクトリ $2=パッケージ $3=見出し
+    local dir=$1 pkg=$2 label=$3 i f changed=()
+    local -A keep=()
+    for i in "${!F_DST[@]}"; do
+        f=$dir/${F_DST[i]}
+        keep[${F_DST[i]}]=1
+        reg_get "$dir" "$pkg" "${F_DST[i]}" || true
+        file_state "$f" "${F_SRC[i]}" "${F_OID[i]}" "$RECORDED"
+        if [[ $STATE == modified ]]; then
+            if [[ -e $f || -L $f ]] && [[ ! -f $f || -L $f ]]; then
+                warn "見送り: $f は通常のファイルではありません。"
+                return 1
+            fi
+            changed+=("$f")
+        fi
+    done
+    if [[ ${#changed[@]} -gt 0 && $FORCE -eq 0 ]]; then
+        warn "見送り: $pkg（$dir）は、配布した版と内容が違います。localcmdpkg diff で確認し、上書きするなら --force を付けてください。"
+        return 1
+    fi
+    echo "$label$PLAN: $pkg $VERSION → $dir"
+    CHANGED=$((CHANGED + 1))
+    [[ $DRY -eq 1 ]] && return 0
+
+    for f in ${changed[@]+"${changed[@]}"}; do
+        backup "$f" || { warn "控えを作れないため中止しました: $f"; return 1; }
+    done
+    for i in "${!F_DST[@]}"; do
+        f=$dir/${F_DST[i]}
+        reg_get "$dir" "$pkg" "${F_DST[i]}" || true
+        file_state "$f" "${F_SRC[i]}" "${F_OID[i]}" "$RECORDED"
+        if [[ $STATE != latest ]]; then
+            write_file "${F_OID[i]}" "$f" || { warn "書き込めません: $f"; save_registry; return 1; }
+        fi
+        reg_set "$dir" "$pkg" "${F_DST[i]}" "${F_OID[i]}"
+    done
+    # 新しい版で使わなくなったファイルを片付ける
+    for i in "${!R_DIR[@]}"; do
+        if [[ ${R_DIR[i]} == "$dir" && ${R_PKG[i]} == "$pkg" && -z ${keep[${R_FILE[i]}]+x} ]]; then
+            f=$dir/${R_FILE[i]}
+            file_state "$f" "" "-" "${R_OID[i]}"
+            if [[ $STATE == old ]]; then
+                rm -f -- "$f" || { warn "削除できません: $f"; continue; }
+                echo "    不要になったファイルを削除: ${R_FILE[i]}"
+            elif [[ $STATE == modified ]]; then
+                echo "    不要になりましたが、変更されているので残します: ${R_FILE[i]}"
+            fi
+            unset "R_DIR[i]" "R_PKG[i]" "R_FILE[i]" "R_OID[i]"
+        fi
+    done
+    save_registry
+}
+
+# ---- 導入先の決定 ----
+
+abs_dir() { ABS=$(CDPATH='' cd -- "$1" 2>/dev/null && pwd -P); }
+
+repo_root() {
+    local top
+    top=$(git rev-parse --show-toplevel 2>/dev/null) && [[ -n $top ]] ||
+        die "git リポジトリの中で実行してください（~/bin なら -g、フォルダを指定するなら --dir）。"
+    abs_dir "$top" || die "フォルダを開けません: $top"
+}
+
+# パッケージ $1 の導入先を ABS に入れる
+target_dir() {
+    local where=$WHERE
+    [[ -z $where ]] && where=${PKG_SCOPE[$1]:-repo}
+    case $where in
+        repo) repo_root ;;
+        global)
+            if [[ ! -d $BIN_DIR ]]; then
+                if [[ $DRY -eq 1 ]]; then ABS=$BIN_DIR; return; fi
+                mkdir -p "$BIN_DIR" || die "作成できません: $BIN_DIR"
+            fi
+            abs_dir "$BIN_DIR" || die "フォルダを開けません: $BIN_DIR"
+            ;;
+        dir) abs_dir "$DIR_ARG" || die "フォルダを開けません: $DIR_ARG" ;;
+    esac
+    [[ $ABS != *"$TAB"* && $ABS != *$'\n'* ]] || die "タブや改行を含むフォルダは扱えません: $ABS"
+}
+
+is_source_tree() { [[ -f $1/$CATALOG ]]; }
+
+# ---- 各コマンド ----
+
+# フォルダ $1 のリポジトリのリモート origin を REMOTE に入れる（なければ失敗）
+origin_of() {
+    local top
+    REMOTE=$(cd -- "$1" && git config --get remote.origin.url) && [[ -n $REMOTE ]] || return 1
+    # リモートがフォルダなら、相対パスや C:/… の表記をそろえる
+    top=$(CDPATH='' cd -- "$1" && [[ -d $REMOTE ]] && cd -- "$REMOTE" && pwd -P) && REMOTE=$top
+    return 0
+}
+
+# 手元のリポジトリ $1 の最新コミットが配布元に含まれていなければ知らせる
+note_unpushed() {
+    local oid
+    oid=$(cd -- "$1" && git rev-parse --verify --quiet HEAD) || return 0
+    G merge-base --is-ancestor "$oid" HEAD 2>/dev/null && return 0
+    echo "注意: $1 の最新のコミットは、配布元のブランチ $(G symbolic-ref --short HEAD) にまだありません。"
+    echo "      配布するには、git push のあと localcmdpkg update を実行してください。"
+}
+
+# init で省略された配布元の候補を GUESS に、手元のフォルダがあれば GUESS_DIR に入れる。
+# 今いるリポジトリ、このスクリプトがあるリポジトリ、登録済みの配布元の順に探す。
+# 手元のファイルの状態に左右されないように、リモート origin があればそちらを候補にする
+guess_source() {
+    local d top
+    GUESS_DIR=""
+    for d in . "${BASH_SOURCE[0]%/*}"; do
+        top=$(cd -- "$d" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null) && [[ -n $top ]] || continue
+        abs_dir "$top" || continue
+        if is_source_tree "$ABS"; then
+            GUESS=$ABS GUESS_DIR=$ABS
+            if origin_of "$ABS"; then GUESS=$REMOTE; fi
+            return 0
+        fi
+    done
+    [[ -d $CACHE ]] && GUESS=$(G config --get remote.origin.url) && [[ -n $GUESS ]] || return 1
+    # フォルダは C:/…/. のような表記で記録されていることがあるので、表記をそろえる
+    if [[ -d $GUESS ]] && abs_dir "$GUESS"; then GUESS=$ABS; fi
+    return 0
+}
+
+confirm() { # y か n が入力されるまで聞く。入力がなければ n とみなす
+    local reply
+    while :; do
+        printf '%s [y/n]: ' "$1"
+        IFS= read -r reply || { echo; return 1; }
+        case ${reply%$'\r'} in
+            [yY] | [yY][eE][sS]) return 0 ;;
+            [nN] | [nN][oO]) return 1 ;;
+        esac
+    done
+}
+
+cmd_init() {
+    [[ ${#ARGS[@]} -le 1 ]] || bad_usage "init に指定できる配布元は1つです。"
+    local src tmp=$CACHE.tmp.$$ dir="" hint=""
+    if [[ ${#ARGS[@]} -eq 1 ]]; then
+        src=${ARGS[0]}
+        [[ -n $src ]] || bad_usage "配布元が空です。"
+    else
+        guess_source || die "配布元の候補が見つかりません。$CATALOG のあるリポジトリの中で実行するか、localcmdpkg init <配布元> で指定してください。"
+        src=$GUESS dir=$GUESS_DIR
+        echo "配布元のリポジトリ: $src"
+        if [[ -n $dir && $dir != "$src" ]]; then
+            echo "  （$dir のリモート origin）"
+            hint=" 手元のフォルダを配布元にするなら localcmdpkg init <フォルダ> を実行してください。"
+        else
+            dir=""
+        fi
+        confirm "このリポジトリを配布元に登録しますか？" || die "登録しませんでした。別の配布元は localcmdpkg init <配布元> で指定できます。"
+    fi
+    local from=$src at=.
+    mkdir -p "$DATA_DIR" || die "作成できません: $DATA_DIR"
+    # Windows の bash は [ ] や * を含むパスを変換せずに git へ渡すため、
+    # 配布元がフォルダのときは、そこへ移動してから . で指定する
+    if [[ -d $src ]]; then
+        abs_dir "$src" || die "フォルダを開けません: $src"
+        src=$ABS from=. at=$ABS
+    fi
+    if ! (cd -- "$at" && git clone --quiet --bare -- "$from" "$tmp"); then
+        rm -rf -- "$tmp"
+        die "配布元を取得できませんでした: $src$hint"
+    fi
+    if ! git --git-dir="$tmp" cat-file -e "HEAD:$CATALOG" 2>/dev/null; then
+        rm -rf -- "$tmp"
+        die "配布元に $CATALOG がないため、登録しませんでした: $src（コミットと、リモートの場合は git push が必要です）"
+    fi
+    rm -rf -- "$CACHE"
+    mv -- "$tmp" "$CACHE" || die "配布元を保存できません: $CACHE"
+    echo "配布元を登録しました: $src"
+    load_catalog
+    echo "${#PKG_NAMES[@]} 個のパッケージがあります。localcmdpkg list で確認できます。"
+    if [[ -n $dir ]]; then note_unpushed "$dir"; fi
+}
+
+cmd_update() {
+    [[ -d $CACHE ]] || die "配布元が登録されていません。localcmdpkg init <配布元> を実行してください。"
+    G fetch --quiet --prune origin '+refs/heads/*:refs/heads/*' || die "配布元から取り込めませんでした。"
+    load_catalog
+    load_registry
+    list_targets
+    local i old=0 mod=0
+    for i in "${!T_DIR[@]}"; do
+        [[ -n ${PKG_SPEC[${T_PKG[i]}]+x} ]] || continue
+        load_files "${T_PKG[i]}" || continue
+        pkg_state "${T_DIR[i]}" "${T_PKG[i]}"
+        case $PSTATE in old) old=$((old + 1)) ;; modified) mod=$((mod + 1)) ;; esac
+    done
+    echo "取り込みました: $(G log -1 --date=format:'%Y-%m-%d %H:%M' --format='%cd %h %s' HEAD)"
+    echo "更新できる導入先: $old 件、変更されている導入先: $mod 件"
+    if [[ $old -gt 0 ]]; then echo "localcmdpkg upgrade で更新できます。"; fi
+    # 配布元の手元のリポジトリで実行したときは、push のし忘れを知らせる
+    local top src
+    src=$(G config --get remote.origin.url) || return 0
+    if [[ -d $src ]] && abs_dir "$src"; then src=$ABS; fi
+    top=$(git rev-parse --show-toplevel 2>/dev/null) && [[ -n $top ]] && abs_dir "$top" || return 0
+    if is_source_tree "$ABS" && origin_of "$ABS" && [[ $REMOTE == "$src" ]]; then note_unpushed "$ABS"; fi
+}
+
+cmd_list() {
+    load_catalog
+    load_registry
+    list_targets
+    local name i
+    for name in "${PKG_NAMES[@]}"; do
+        load_files "$name" || continue
+        pkg_version
+        printf '%s  %s  [%s]  %s\n' "$name" "$VERSION" "${PKG_SCOPE[$name]}" "${PKG_DESC[$name]}"
+        for i in "${!T_DIR[@]}"; do
+            [[ ${T_PKG[i]} == "$name" ]] || continue
+            pkg_state "${T_DIR[i]}" "$name"
+            case $PSTATE in
+                latest) printf '    最新      ' ;;
+                old) printf '    更新あり  ' ;;
+                modified) printf '    変更あり  ' ;;
+                missing) printf '    なし      ' ;;
+            esac
+            printf '%s\n' "${T_DIR[i]}"
+        done
+    done
+    for i in "${!T_DIR[@]}"; do
+        [[ -n ${PKG_SPEC[${T_PKG[i]}]+x} ]] || echo "${T_PKG[i]}  （配布終了）  ${T_DIR[i]}"
+    done
+}
+
+cmd_install() {
+    [[ ${#ARGS[@]} -gt 0 ]] || bad_usage "install にはパッケージ名を指定してください。"
+    load_catalog
+    load_registry
+    local name
+    for name in "${ARGS[@]}"; do require_pkg "$name"; done
+    for name in "${ARGS[@]}"; do install_one "$name"; done
+    if [[ $DRY -eq 1 ]]; then echo "インストールの対象: $CHANGED 件"; fi
+}
+
+install_one() {
+    local name=$1
+    target_dir "$name"
+    if is_source_tree "$ABS"; then warn "配布元のリポジトリ自身にはインストールできません: $ABS"; return; fi
+    if is_excluded "$ABS"; then
+        warn "見送り: $ABS は管理の対象から外されています。localcmdpkg include '$X_HIT' で戻せます。"
+        return
+    fi
+    load_files "$name" || return
+    pkg_version
+    pkg_state "$ABS" "$name"
+    if [[ $PSTATE == latest ]] && reg_get "$ABS" "$name" "${F_DST[0]}"; then
+        echo "すでに最新です: $name（$ABS）"
+        return
+    fi
+    place "$ABS" "$name" "インストール" || return
+    if [[ $ABS == "$BIN_DIR" && :$PATH: != *":$BIN_DIR:"* ]]; then
+        echo "    $BIN_DIR が PATH にありません。シェルを開き直しても使えないときは、PATH に追加してください。"
+    fi
+}
+
+# フォルダ $1 がリポジトリ $2 のものか。サブフォルダは含め、中にある別のリポジトリは除く
+in_repo() {
+    local top
+    [[ $1 == "$2" ]] && return 0
+    [[ $1 == "$2"/* ]] || return 1
+    [[ -d $1 ]] || return 0
+    top=$(cd -- "$1" && git rev-parse --show-toplevel 2>/dev/null) && abs_dir "$top" && [[ $ABS == "$2" ]]
+}
+
+cmd_upgrade() {
+    load_catalog
+    load_registry
+    list_targets
+    local i name here="" done_count=0
+    local -A only=()
+    for name in ${ARGS[@]+"${ARGS[@]}"}; do require_pkg "$name"; only[$name]=1; done
+    if [[ $HERE -eq 1 ]]; then repo_root; here=$ABS; fi
+    for i in "${!T_DIR[@]}"; do
+        name=${T_PKG[i]}
+        [[ ${#only[@]} -eq 0 || -n ${only[$name]+x} ]] || continue
+        [[ -z $here ]] || in_repo "${T_DIR[i]}" "$here" || continue
+        if [[ -z ${PKG_SPEC[$name]+x} ]]; then
+            echo "配布が終了しています: $name（${T_DIR[i]}）"
+            continue
+        fi
+        load_files "$name" || continue
+        pkg_state "${T_DIR[i]}" "$name"
+        case $PSTATE in
+            latest) continue ;;
+            missing)
+                echo "ファイルがないため飛ばします: $name（${T_DIR[i]}）。記録から外すには localcmdpkg prune を実行してください。"
+                continue
+                ;;
+        esac
+        pkg_version
+        place "${T_DIR[i]}" "$name" "更新" && done_count=$((done_count + 1))
+    done
+    if [[ $DRY -eq 1 ]]; then echo "更新の対象: $done_count 件"; else echo "更新しました: $done_count 件"; fi
+}
+
+remove_one() { # $1=ディレクトリ $2=パッケージ
+    local i f src s changed=() files=()
+    local -A srcs=()
+    if [[ -n ${PKG_SPEC[$2]+x} ]] && load_files "$2"; then
+        for i in "${!F_DST[@]}"; do srcs[${F_DST[i]}]=${F_SRC[i]}; done
+    fi
+    for i in "${!R_DIR[@]}"; do
+        [[ ${R_DIR[i]} == "$1" && ${R_PKG[i]} == "$2" ]] || continue
+        f=$1/${R_FILE[i]}
+        src=${srcs[${R_FILE[i]}]-}
+        file_state "$f" "$src" "-" "${R_OID[i]}"
+        s=$STATE
+        [[ $s == missing ]] && continue
+        if [[ -d $f && ! -L $f ]]; then warn "見送り: $f はフォルダです。"; return 1; fi
+        files+=("$f")
+        [[ $s == modified ]] && changed+=("$f")
+    done
+    if [[ ${#changed[@]} -gt 0 && $FORCE -eq 0 ]]; then
+        warn "見送り: $2（$1）は、配布した版と内容が違います。削除するなら --force を付けてください。"
+        return 1
+    fi
+    echo "削除$PLAN: $2 ← $1"
+    if [[ $DRY -eq 1 ]]; then CHANGED=$((CHANGED + 1)); return 0; fi
+    for f in ${changed[@]+"${changed[@]}"}; do
+        backup "$f" || { warn "控えを作れないため中止しました: $f"; return 1; }
+    done
+    for f in ${files[@]+"${files[@]}"}; do
+        rm -f -- "$f" || { warn "削除できません: $f"; return 1; }
+    done
+    reg_drop "$1" "$2"
+    save_registry
+    CHANGED=$((CHANGED + 1))
+}
+
+cmd_remove() {
+    [[ ${#ARGS[@]} -gt 0 ]] || bad_usage "remove にはパッケージ名を指定してください。"
+    load_catalog
+    load_registry
+    list_targets
+    local name i found
+    for name in "${ARGS[@]}"; do
+        found=0
+        if [[ $ALL -eq 0 ]]; then target_dir "$name"; fi
+        for i in "${!T_DIR[@]}"; do
+            [[ ${T_PKG[i]} == "$name" ]] || continue
+            [[ $ALL -eq 1 || ${T_DIR[i]} == "$ABS" ]] || continue
+            found=1
+            remove_one "${T_DIR[i]}" "$name"
+        done
+        if [[ $found -eq 0 ]]; then
+            if [[ $ALL -eq 1 ]]; then warn "インストールされていません: $name"; else warn "インストールされていません: $name（$ABS）"; fi
+        fi
+    done
+    if [[ $DRY -eq 1 ]]; then echo "削除の対象: $CHANGED 件"; else echo "削除しました: $CHANGED 件"; fi
+}
+
+cmd_diff() {
+    [[ ${#ARGS[@]} -gt 0 ]] || bad_usage "diff にはパッケージ名を指定してください。"
+    load_catalog
+    local name i f
+    for name in "${ARGS[@]}"; do
+        require_pkg "$name"
+        target_dir "$name"
+        load_files "$name" || continue
+        for i in "${!F_DST[@]}"; do
+            f=$ABS/${F_DST[i]}
+            if [[ ! -f $f ]]; then echo "ファイルがありません: $f"; continue; fi
+            diff -u --strip-trailing-cr --label "導入先: $f" --label "最新版: ${F_SRC[i]}" -- "$f" <(G cat-file blob "${F_OID[i]}") || true
+        done
+    done
+}
+
+cmd_scan() {
+    [[ ${#ARGS[@]} -eq 1 ]] || bad_usage "scan には探すフォルダを1つ指定してください。"
+    load_catalog
+    load_registry
+    local root name f dir label status expr=() hits=() count=0 added=0 skipped=0
+    local -A owner=()
+    abs_dir "${ARGS[0]}" || die "フォルダを開けません: ${ARGS[0]}"
+    root=$ABS
+    for name in "${PKG_NAMES[@]}"; do
+        load_files "$name" || continue
+        # 代表として先頭のファイル名で探す
+        owner[${F_DST[0]}]+="$name "
+        # find の -name では [ や * が記号として扱われるので、打ち消す
+        f=${F_DST[0]//\\/\\\\}; f=${f//\[/\\[}; f=${f//\*/\\*}; f=${f//\?/\\?}
+        expr+=(${expr[@]+-o} -name "$f")
+    done
+    [[ ${#expr[@]} -gt 0 ]] || die "探すパッケージがありません。"
+    while IFS= read -r -d '' f; do hits+=("$f"); done < <(
+        find "$root" \( -name .git -o -name node_modules \) -prune -o -type f \( "${expr[@]}" \) -print0 2>/dev/null
+    )
+    for f in ${hits[@]+"${hits[@]}"}; do
+        dir=${f%/*}
+        [[ -n $dir ]] || dir=/
+        in_source_tree "$dir" "$root" && continue
+        [[ $dir != *"$TAB"* && $dir != *$'\n'* ]] || { warn "タブや改行を含むため飛ばします: $dir"; continue; }
+        if is_excluded "$dir"; then skipped=$((skipped + 1)); continue; fi
+        for name in ${owner[${f##*/}]}; do
+            load_files "$name" || continue
+            pkg_state "$dir" "$name"
+            case $PSTATE in
+                latest) label="最新    " ;;
+                old) label="古い版  " ;;
+                *) label="内容不明" ;;
+            esac
+            count=$((count + 1))
+            status=未登録
+            if reg_get "$dir" "$name" "${F_DST[0]}"; then
+                status=登録済み
+            elif [[ $ADOPT -eq 1 ]]; then
+                status=登録$PLAN
+                added=$((added + 1))
+                [[ $DRY -eq 1 ]] || adopt "$dir" "$name"
+            fi
+            echo "$label  $status  $name  $dir"
+        done
+    done
+    if [[ $ADOPT -eq 1 && $DRY -eq 0 ]]; then
+        save_registry
+        echo "見つかったもの: $count 件、新しく登録したもの: $added 件（ファイルは書き換えていません）"
+        [[ $added -eq 0 ]] || echo "localcmdpkg upgrade で最新にできます。"
+    elif [[ $ADOPT -eq 1 ]]; then
+        echo "見つかったもの: $count 件、新しく登録するもの: $added 件"
+    else
+        echo "見つかったもの: $count 件（--adopt を付けると管理対象に登録します）"
+    fi
+    [[ $skipped -eq 0 ]] || echo "除外したフォルダにあるため飛ばしたもの: $skipped 件"
+}
+
+# 配布元の作業フォルダの中か（原本を導入先として扱わないため）
+in_source_tree() { # $1=調べるフォルダ $2=探し始めたフォルダ
+    local d=$1
+    while :; do
+        is_source_tree "$d" && return 0
+        [[ $d == "$2" || $d == / || $d != */* ]] && return 1
+        d=${d%/*}
+    done
+}
+
+# 今あるファイルを、書き換えずに記録だけする。
+# 配布した版と一致しないファイルは "-" とし、更新のときに変更ありとして扱う
+adopt() {
+    local i oid
+    for i in "${!F_DST[@]}"; do
+        file_state "$1/${F_DST[i]}" "${F_SRC[i]}" "${F_OID[i]}" ""
+        case $STATE in
+            missing) continue ;;
+            modified) oid=- ;;
+            *) oid=$(G hash-object --stdin <"$1/${F_DST[i]}") ;;
+        esac
+        reg_set "$1" "$2" "${F_DST[i]}" "$oid"
+    done
+}
+
+cmd_exclude() {
+    load_registry
+    [[ ${#ARGS[@]} -le 1 ]] || bad_usage "exclude に指定できるフォルダは1つです。"
+    if [[ ${#ARGS[@]} -eq 0 ]]; then
+        if [[ ${#X_DIR[@]} -eq 0 ]]; then echo "除外しているフォルダはありません。"; else printf '%s\n' "${X_DIR[@]}"; fi
+        return
+    fi
+    local i dir count=0
+    abs_dir "${ARGS[0]}" || die "フォルダを開けません: ${ARGS[0]}"
+    dir=$ABS
+    [[ $dir != *$'\n'* ]] || die "改行を含むフォルダは扱えません。"
+    if is_excluded "$dir"; then echo "すでに除外しています: $X_HIT"; return; fi
+    X_DIR+=("$dir")
+    list_targets
+    for i in "${!T_DIR[@]}"; do
+        is_excluded "${T_DIR[i]}" || continue
+        echo "記録から外す${PLAN#の}: ${T_PKG[i]}（${T_DIR[i]}）"
+        count=$((count + 1))
+        reg_drop "${T_DIR[i]}" "${T_PKG[i]}"
+    done
+    if [[ $DRY -eq 1 ]]; then echo "記録から外れるもの: $count 件"; return; fi
+    # 先に除外を記録する。途中で止まっても、対象に戻ることはない
+    save_excluded
+    save_registry
+    echo "除外しました: $dir（記録から外したもの: $count 件。ファイルは消していません）"
+}
+
+cmd_include() {
+    [[ ${#ARGS[@]} -eq 1 ]] || bad_usage "include にはフォルダを1つ指定してください。"
+    load_registry
+    local i dir=${ARGS[0]%/}
+    # 削除されたフォルダも指定できるように、開けなければ書かれたとおりに探す
+    if abs_dir "${ARGS[0]}"; then dir=$ABS; fi
+    for i in "${!X_DIR[@]}"; do
+        [[ ${X_DIR[i]} == "$dir" ]] || continue
+        unset "X_DIR[i]"
+        if [[ $DRY -eq 1 ]]; then echo "除外の取り消し$PLAN: $dir"; return; fi
+        save_excluded
+        echo "除外を取り消しました: $dir"
+        echo "管理の対象に戻すには、localcmdpkg scan '$dir' --adopt を実行してください。"
+        return
+    done
+    if is_excluded "$dir"; then die "親のフォルダが除外されています: $X_HIT"; fi
+    die "除外されていません: $dir"
+}
+
+cmd_prune() {
+    load_registry
+    list_targets
+    local i j alive count=0
+    for i in "${!T_DIR[@]}"; do
+        alive=0
+        for j in "${!R_DIR[@]}"; do
+            if [[ ${R_DIR[j]} == "${T_DIR[i]}" && ${R_PKG[j]} == "${T_PKG[i]}" ]] &&
+                [[ -e ${R_DIR[j]}/${R_FILE[j]} || -L ${R_DIR[j]}/${R_FILE[j]} ]]; then alive=1; break; fi
+        done
+        [[ $alive -eq 1 ]] && continue
+        echo "記録から外す${PLAN#の}: ${T_PKG[i]}（${T_DIR[i]}）"
+        count=$((count + 1))
+        reg_drop "${T_DIR[i]}" "${T_PKG[i]}"
+    done
+    [[ $DRY -eq 1 || $count -eq 0 ]] || save_registry
+    if [[ $DRY -eq 1 ]]; then echo "記録から外れるもの: $count 件"; else echo "記録から外しました: $count 件"; fi
+}
+
+# ---- README の「自己開発のコマンド」欄 ----
+#
+# 目印の行で囲んだ範囲だけを扱い、表の行だけを追加・変更・削除する。
+# 欄の中に手で書いた文章や、欄の外の内容は変えない。
+
+README_BEGIN='<!-- localcmdpkg:begin -->'
+README_END='<!-- localcmdpkg:end -->'
+BOM=$'\xef\xbb\xbf'
+
+# リポジトリ $1 の README を読み、RM_FILE（なければ空）, RM_LINES, RM_EOL, RM_BEGIN, RM_END に入れる
+load_readme() {
+    local f base line i other=""
+    RM_FILE="" RM_LINES=() RM_EOL="" RM_BEGIN=-1 RM_END=-1 RM_FINAL_NL=1
+    for f in "$1"/*; do
+        base=${f##*/}
+        case $base in
+            README.md) RM_FILE=$f; break ;;
+            [Rr][Ee][Aa][Dd][Mm][Ee].[Mm][Dd]) RM_FILE=$f ;;
+            [Rr][Ee][Aa][Dd][Mm][Ee] | [Rr][Ee][Aa][Dd][Mm][Ee].*) other=$base ;;
+        esac
+    done
+    if [[ -z $RM_FILE ]]; then
+        [[ -z $other ]] || die "README.md がなく、$other があります。README.md を用意してから実行してください。"
+        return 0
+    fi
+    [[ -f $RM_FILE && ! -L $RM_FILE ]] || die "通常のファイルではないため扱えません: $RM_FILE"
+    # 文字コードが違うファイル（UTF-16 や Shift_JIS、git-crypt の暗号文）に書き足すと壊れる
+    if [[ $(tr -d '\0' <"$RM_FILE" | wc -c) -ne $(wc -c <"$RM_FILE") ]] ||
+        { command -v iconv >/dev/null 2>&1 && ! iconv -f UTF-8 -t UTF-8 <"$RM_FILE" >/dev/null 2>&1; }; then
+        die "UTF-8 のファイルではないため扱えません: $RM_FILE"
+    fi
+    while IFS= read -r line || [[ -n $line ]]; do RM_LINES+=("$line"); done <"$RM_FILE"
+    if [[ ${#RM_LINES[@]} -gt 0 ]]; then
+        [[ ${RM_LINES[0]} == *$'\r' ]] && RM_EOL=$'\r'
+        [[ -z $(tail -c 1 "$RM_FILE") ]] || RM_FINAL_NL=0
+    fi
+    for i in "${!RM_LINES[@]}"; do
+        trim "${RM_LINES[i]#"$BOM"}"
+        if [[ $TRIMMED == "$README_BEGIN" ]]; then
+            [[ $RM_BEGIN -eq -1 ]] || die "欄の始まりの目印が2つあります: $RM_FILE"
+            RM_BEGIN=$i
+        elif [[ $TRIMMED == "$README_END" ]]; then
+            [[ $RM_BEGIN -ge 0 && $RM_END -eq -1 ]] || die "欄の目印の並びが正しくありません: $RM_FILE"
+            RM_END=$i
+        fi
+    done
+    [[ $RM_BEGIN -eq -1 || $RM_END -ge 0 ]] || die "欄の終わりの目印（$README_END）がありません: $RM_FILE"
+}
+
+# 表の行なら、書かれているパッケージ名を ROW_NAME に入れる
+row_name() {
+    local re='^[[:space:]]*\|[[:space:]]*`?([A-Za-z0-9][A-Za-z0-9._+-]*)`?[[:space:]]*\|'
+    [[ $1 =~ $re ]] && ROW_NAME=${BASH_REMATCH[1]}
+}
+
+# 欄に書かれているパッケージ名を LISTED に入れる
+readme_names() {
+    local i
+    local -A seen=()
+    LISTED=()
+    [[ $RM_BEGIN -ge 0 ]] || return 0
+    for ((i = RM_BEGIN + 1; i < RM_END; i++)); do
+        row_name "${RM_LINES[i]}" || continue
+        [[ -z ${seen[$ROW_NAME]+x} ]] || continue
+        seen[$ROW_NAME]=1
+        LISTED+=("$ROW_NAME")
+    done
+}
+
+make_row() { # load_files 済みであること
+    ROW="| \`$1\` | \`${F_DST[0]}\` | ${PKG_DESC[$1]//|/\\|} |"
+}
+
+TABLE_HEAD=('| 名前 | ファイル | 説明 |' '|---|---|---|')
+
+# 新しい欄を SECTION に作る。$@=表の行
+new_section() {
+    local url
+    SECTION=("$README_BEGIN" '## 自己開発のコマンド' ''
+        'このリポジトリで使う、自己開発のコマンドです。`localcmdpkg` でインストール・更新します。' ''
+        "${TABLE_HEAD[@]}" "$@" ''
+        '- この PC に入っているかを確認する: `localcmdpkg readme`'
+        '- 足りないものをインストールする: `localcmdpkg readme install`')
+    url=$(G config --get remote.origin.url) || url=""
+    # URL にパスワードが含まれていれば取り除く
+    if [[ $url =~ ^([a-z+]+://[^/:@]*):[^/@]*@(.*)$ ]]; then url="${BASH_REMATCH[1]}@${BASH_REMATCH[2]}"; fi
+    if [[ $url =~ ^[a-z+]+://[A-Za-z0-9@:/._~+%-]+$ || $url =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9/._~+-]+$ ]]; then
+        SECTION+=('' '`localcmdpkg` が入っていない PC では、先に次を実行します。' ''
+            '```bash'
+            "URL=$url"
+            't=$(mktemp -d)'
+            'git clone --depth 1 "$URL" "$t/src"'
+            'bash "$t/src/localcmdpkg" init "$URL"'
+            'bash "$t/src/localcmdpkg" install localcmdpkg'
+            'rm -rf "$t"'
+            '```')
+    fi
+    SECTION+=("$README_END")
+}
+
+# NEW_LINES を README に書く。$1=リポジトリ
+save_readme() {
+    local file=${RM_FILE:-$1/README.md} tmp i last=$((${#NEW_LINES[@]} - 1))
+    tmp=$file.localcmdpkg-tmp.$$
+    if [[ -n $RM_FILE ]]; then cp -p -- "$RM_FILE" "$tmp" || die "書き込めません: $tmp"; fi
+    if (
+        for i in "${!NEW_LINES[@]}"; do
+            printf '%s' "${NEW_LINES[i]}" || exit 1
+            if [[ $i -lt $last || $RM_FINAL_NL -eq 1 ]]; then printf '\n' || exit 1; fi
+        done
+    ) >"$tmp" && mv -f -- "$tmp" "$file"; then return 0; fi
+    rm -f -- "$tmp"
+    die "書き込めません: $file"
+}
+
+readme_edit() { # $1=add か remove、残り=パッケージ名
+    local mode=$1 root=$ABS name i n line last=-1 rows=()
+    local -A row=() drop=() used=()
+    shift
+    for name in "$@"; do
+        if [[ $mode == add ]]; then
+            require_pkg "$name"
+            load_files "$name" || return 1
+            make_row "$name"
+            row[$name]=$ROW
+        else
+            drop[$name]=1
+        fi
+    done
+    NEW_LINES=()
+    if [[ $RM_BEGIN -eq -1 ]]; then
+        if [[ $mode == remove ]]; then warn "README に「自己開発のコマンド」欄がありません。"; return 1; fi
+        for name in "$@"; do
+            [[ -z ${used[$name]+x} ]] || continue
+            used[$name]=1
+            rows+=("${row[$name]}")
+        done
+        new_section "${rows[@]}"
+        if [[ -z $RM_FILE ]]; then
+            NEW_LINES=("# ${root##*/}" '')
+        else
+            NEW_LINES=(${RM_LINES[@]+"${RM_LINES[@]}"})
+            # 元の最後の行に改行がなければ、改行コードも補う
+            n=${#NEW_LINES[@]}
+            if [[ $n -gt 0 ]]; then
+                if [[ $RM_FINAL_NL -eq 0 ]]; then NEW_LINES[n - 1]+=$RM_EOL; fi
+                trim "${NEW_LINES[n - 1]}"
+                if [[ -n $TRIMMED ]]; then NEW_LINES+=("$RM_EOL"); fi
+            fi
+            RM_FINAL_NL=1
+        fi
+        for line in "${SECTION[@]}"; do NEW_LINES+=("$line$RM_EOL"); done
+        echo "README に欄を追加$PLAN: $*"
+    else
+        # 表の最後の行を探す。新しい行はその次に入れる
+        for ((i = RM_BEGIN + 1; i < RM_END; i++)); do
+            trim "${RM_LINES[i]}"
+            if [[ $TRIMMED == \|* ]]; then last=$i; fi
+        done
+        for i in "${!RM_LINES[@]}"; do
+            line=${RM_LINES[i]}
+            if [[ $last -eq -1 && $i -eq $RM_END && $mode == add ]]; then
+                for n in "${TABLE_HEAD[@]}"; do NEW_LINES+=("$n$RM_EOL"); done
+                add_rows "$@"
+            fi
+            if ((i > RM_BEGIN && i < RM_END)) && row_name "$line"; then
+                if [[ -n ${drop[$ROW_NAME]+x} ]]; then
+                    used[$ROW_NAME]=1
+                elif [[ -n ${row[$ROW_NAME]+x} ]]; then
+                    if [[ -z ${used[$ROW_NAME]+x} ]]; then NEW_LINES+=("${row[$ROW_NAME]}$RM_EOL"); fi
+                    used[$ROW_NAME]=1
+                else
+                    NEW_LINES+=("$line")
+                fi
+            else
+                NEW_LINES+=("$line")
+            fi
+            if [[ $i -eq $last && $mode == add ]]; then add_rows "$@"; fi
+        done
+        for name in "$@"; do
+            if [[ $mode == remove && -z ${used[$name]+x} ]]; then warn "README の欄にありません: $name"; fi
+        done
+        if [[ "${NEW_LINES[*]}" == "${RM_LINES[*]}" ]]; then echo "README に変更はありません。"; return 0; fi
+        if [[ $mode == add ]]; then echo "README に記載$PLAN: $*"; else echo "README から削除$PLAN: ${!used[*]}"; fi
+    fi
+    [[ $DRY -eq 1 ]] && return 0
+    save_readme "$root"
+}
+
+add_rows() { # readme_edit の row, used を使う
+    local name
+    for name in "$@"; do
+        [[ -z ${used[$name]+x} ]] || continue
+        used[$name]=1
+        NEW_LINES+=("${row[$name]}$RM_EOL")
+    done
+}
+
+# パッケージ $1 が、リポジトリ $2 の中か ~/bin にあるかを調べ、
+# FOUND に「状態<TAB>場所」を入れる
+find_installed() {
+    local i d dirs=("$2") bin=$BIN_DIR
+    local -A seen=()
+    if [[ -d $BIN_DIR ]]; then abs_dir "$BIN_DIR"; bin=$ABS; fi
+    dirs+=("$bin")
+    for i in "${!T_DIR[@]}"; do
+        if [[ ${T_PKG[i]} == "$1" ]] && in_repo "${T_DIR[i]}" "$2"; then dirs+=("${T_DIR[i]}"); fi
+    done
+    FOUND=()
+    for d in "${dirs[@]}"; do
+        [[ -z ${seen[$d]+x} ]] || continue
+        seen[$d]=1
+        pkg_state "$d" "$1"
+        [[ $PSTATE == missing ]] || FOUND+=("$PSTATE$TAB$d")
+    done
+}
+
+readme_status() { # $1=リポジトリ。足りないものを MISSING に入れる
+    local name item old=0
+    MISSING=()
+    for name in "${LISTED[@]}"; do
+        if [[ -z ${PKG_SPEC[$name]+x} ]]; then
+            printf '一覧にない  %s\n' "$name"
+            RESULT=1
+            continue
+        fi
+        load_files "$name" || continue
+        find_installed "$name" "$1"
+        if [[ ${#FOUND[@]} -eq 0 ]]; then
+            printf '未導入      %s  %s\n' "$name" "${PKG_DESC[$name]}"
+            MISSING+=("$name")
+            RESULT=1
+            continue
+        fi
+        for item in "${FOUND[@]}"; do
+            case ${item%%"$TAB"*} in
+                latest) printf '最新        %s  %s\n' "$name" "${item#*"$TAB"}" ;;
+                old) printf '更新あり    %s  %s\n' "$name" "${item#*"$TAB"}"; old=1 RESULT=1 ;;
+                modified) printf '変更あり    %s  %s\n' "$name" "${item#*"$TAB"}"; RESULT=1 ;;
+            esac
+        done
+    done
+    if [[ $old -eq 1 ]]; then echo "更新するには localcmdpkg upgrade を実行してください。"; fi
+}
+
+cmd_readme() {
+    local sub=${ARGS[0]:-status} root name
+    [[ $sub == install || -z $WHERE ]] || bad_usage "導入先の指定は readme install で使います。"
+    case $sub in
+        add | remove) [[ ${#ARGS[@]} -ge 2 ]] || bad_usage "readme $sub にはパッケージ名を指定してください。" ;;
+        status | install) [[ ${#ARGS[@]} -le 1 ]] || bad_usage "readme $sub にパッケージ名は指定できません。" ;;
+        *) bad_usage "readme のあとは add / remove / install です: $sub" ;;
+    esac
+    load_catalog
+    load_registry
+    list_targets
+    repo_root
+    root=$ABS
+    load_readme "$root"
+    if [[ $sub == add || $sub == remove ]]; then
+        readme_edit "$sub" "${ARGS[@]:1}"
+        return
+    fi
+    readme_names
+    if [[ ${#LISTED[@]} -eq 0 ]]; then
+        echo "README に自己開発のコマンドの記載がありません。localcmdpkg readme add <名前...> で追加できます。"
+        return
+    fi
+    readme_status "$root"
+    if [[ ${#MISSING[@]} -eq 0 ]]; then
+        if [[ $sub == install ]]; then echo "足りないものはありません。"; fi
+        return
+    fi
+    if [[ $sub == status ]]; then
+        echo "未導入のものを入れるには localcmdpkg readme install を実行してください。"
+        return
+    fi
+    if [[ $DRY -eq 0 ]]; then
+        confirm "未導入の ${#MISSING[@]} 個（${MISSING[*]}）をインストールしますか？" || die "インストールしませんでした。"
+    fi
+    RESULT=0
+    for name in "${MISSING[@]}"; do install_one "$name"; done
+    if [[ $DRY -eq 1 ]]; then echo "インストールの対象: $CHANGED 件"; fi
+}
+
+main() {
+    RESULT=0 DRY=0 FORCE=0 ALL=0 HERE=0 ADOPT=0 WHERE="" DIR_ARG="" ABS="" CHANGED=0 PLAN=""
+    ARGS=()
+    STAMP=$(date +%Y%m%d-%H%M%S)
+    [[ $# -gt 0 ]] || { usage >&2; exit 2; }
+    local cmd=$1
+    shift
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -g | --global) WHERE=global ;;
+            --repo) WHERE=repo ;;
+            --dir)
+                [[ $# -ge 2 && -n $2 ]] || bad_usage "--dir にはフォルダを指定してください。"
+                WHERE=dir DIR_ARG=$2
+                shift
+                ;;
+            --here) HERE=1 ;;
+            --all) ALL=1 ;;
+            --adopt) ADOPT=1 ;;
+            -n | --dry-run) DRY=1 ;;
+            --force) FORCE=1 ;;
+            -h | --help) usage; exit 0 ;;
+            --) shift; ARGS+=("$@"); break ;;
+            -*) bad_usage "不明なオプションです: $1" ;;
+            *) ARGS+=("$1") ;;
+        esac
+        shift
+    done
+    command -v git >/dev/null 2>&1 || die "git が見つかりません。"
+    if [[ $cmd != remove && $ALL -eq 1 ]]; then bad_usage "--all は remove で使います。"; fi
+    if [[ $cmd != upgrade && $HERE -eq 1 ]]; then bad_usage "--here は upgrade で使います。"; fi
+    if [[ $cmd != scan && $ADOPT -eq 1 ]]; then bad_usage "--adopt は scan で使います。"; fi
+    if [[ $DRY -eq 1 ]]; then
+        # 確認だけの指定が黙って無視され、実際に変更されることのないようにする
+        case $cmd in
+            install | upgrade | remove | scan | exclude | include | prune | readme) PLAN=の予定 ;;
+            *) bad_usage "-n は $cmd では使えません。" ;;
+        esac
+    fi
+    if [[ -n $WHERE && $cmd != install && $cmd != remove && $cmd != diff && $cmd != readme ]]; then
+        bad_usage "導入先の指定は install / remove / diff で使います。"
+    fi
+    if [[ $ALL -eq 1 && -n $WHERE ]]; then bad_usage "--all と導入先の指定は同時に使えません。"; fi
+    case $cmd in
+        init) cmd_init ;;
+        update) cmd_update ;;
+        list) cmd_list ;;
+        install) cmd_install ;;
+        upgrade) cmd_upgrade ;;
+        remove) cmd_remove ;;
+        diff) cmd_diff ;;
+        scan) cmd_scan ;;
+        exclude) cmd_exclude ;;
+        include) cmd_include ;;
+        prune) cmd_prune ;;
+        readme) cmd_readme ;;
+        help | -h | --help) usage ;;
+        *) bad_usage "不明なコマンドです: $cmd" ;;
+    esac
+    if [[ $DRY -eq 1 ]]; then echo "-n による確認だけです。ファイルや記録は何も変更していません。"; fi
+    exit "$RESULT"
+}
+
+# 実行中に自分自身が更新されても影響を受けないように、最後まで読み込んでから動かす
+main "$@"; exit

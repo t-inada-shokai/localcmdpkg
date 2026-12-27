@@ -1,0 +1,12 @@
+# localcmdpkg で配布するコマンドの一覧
+#
+# 書式:  名前 | scope | ファイル[, ファイル...] | 説明
+#   scope     既定の導入先。repo = 使うリポジトリのルート、global = ~/bin
+#   ファイル  このリポジトリのルートからのパス。導入先での名前を変えるなら「パス:名前」
+# 版の番号は書かない。ファイルを直してコミットすれば、新しい版として配布される。
+#
+# 例:
+#   mytool | repo   | mytool.sh                      | 使うリポジトリに置くコマンド
+#   report | global | tools/report.sh:report         | tools/report.sh を ~/bin/report として入れる
+
+localcmdpkg | global | localcmdpkg | このツール自身
